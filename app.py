@@ -1,163 +1,59 @@
-import base64
-import requests
 import os
-from mistralai import Mistral
-import traceback
-import json
-from openai import OpenAI
-from PIL import Image
-import fitz
-import io
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import JSONResponse
+from pdf_to_json import PropertyDataExtractor
+from img_to_json import PDFImageDistanceVisualizer
+import uuid
+from image_description import PropertyImageProcessor
+from dotenv import load_dotenv
 
-gpt_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# Load environment variables from .env file
+load_dotenv()
 
-def encode_image(image_bytes):
-    """Encode the image bytes to base64."""
-    try:
-        return base64.b64encode(image_bytes).decode('utf-8')
-    except Exception as e:
-        print(f"Error encoding image: {e}")
-        return None
+app = FastAPI(title="PDF Upload API")
 
-def normalize_image(image):
-    """Normalize image size keeping aspect ratio with max height of 1500."""
-    width, height = image.size
-    if height > 1500:
-        ratio = 1500 / height
-        new_width = int(width * ratio)
-        image = image.resize((new_width, 1500), Image.Resampling.LANCZOS)
-    return image
+UPLOAD_DIR = "local_storage"
+OUTPUT_DIR = "output"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-def extract_json(gpt_result: str):
-    """
-    Extract JSON from a string and return the parsed JSON (as a dictionary or list)
-    along with a string indicating the data type.
-    """
-    try:
-        if '[' in gpt_result:
-            json_start = gpt_result.index('[')
-            json_end = gpt_result.rindex(']') + 1
-        else:
-            json_start = gpt_result.index('{')
-            json_end = gpt_result.rindex('}') + 1
+@app.post("/upload-pdf/")
+async def upload_pdf(file: UploadFile = File(...)):
+    if not file.filename.endswith('.pdf'):
+        raise HTTPException(status_code=400, detail="Only PDF files are allowed")
 
-        json_str = gpt_result[json_start:json_end]
-        
-        lines = json_str.split('\n')
-        cleaned_lines = []
-        for line in lines:
-            if line.strip().startswith('//'):
-                continue
-            if '//' in line:
-                line = line.split('//')[0]
-            cleaned_lines.append(line)
-        json_str = '\n'.join(cleaned_lines)
-        
-        json_data = json.loads(json_str)
-        data_type = type(json_data).__name__
+    # Load API key from environment variable
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="OPENAI_API_KEY not set in environment")
 
-        return data_type, json_data
+    # Save the uploaded PDF temporarily
+    unique_filename = f"{uuid.uuid4()}.pdf"
+    save_path = os.path.join(UPLOAD_DIR, unique_filename)
 
-    except Exception as e:
-        print("DEBUG: Exception in extract_json:", e)
-        traceback.print_exc()
-        return None, str(e)
+    with open(save_path, "wb") as f:
+        content = await file.read()
+        f.write(content)
 
-def generate_gpt_result(prompt: str, final_text: str):
-    """
-    Generates a GPT result based on the provided prompt and final text.
-    """
-    try:
-        combined_prompt = f"{prompt}\n\nReport Text:\n{final_text}"
-        
-        completion = gpt_client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {"role": "developer", "content": "You are a helpful assistant."},
-                {"role": "user", "content": combined_prompt}
-            ]
-        )
-        
-        gpt_result = completion.choices[0].message.content
-        return gpt_result
-    except Exception as e:
-        print("DEBUG: Exception in generate_gpt_result:", e)
-        traceback.print_exc()
-        return ""
+    # Use your extractor
+    extractor = PropertyDataExtractor(api_key=api_key)
+    # extractor.load_extracted_text(r"PDF031525 (1) (1).md")
+    output_markdown_path = os.path.join(OUTPUT_DIR, "extracted_text_per_page.md")
+    extractor.process_pdf_to_markdown(save_path, output_markdown_path, output_dir=OUTPUT_DIR)
+    property_names = extractor.extract_property_names()
+    # extractor.run_complete_extraction(r"extracted_text_per_page.md", property_names)
+    
+    # Now using the output_dir parameter to save in the output folder
+    response = extractor.run_complete_extraction_with_chunking(output_markdown_path, property_names, chunk_size=2, output_dir=OUTPUT_DIR)
+    
+    os.remove(save_path)
 
-def process_pdf(pdf_path: str):
-    """Process PDF file and extract property information from each page."""
-    try:
-        # Initialize Mistral client
-        api_key = os.environ["MISTRAL_API_KEY"]
-        client = Mistral(api_key=api_key)
+    return JSONResponse(
+        content={"message": "PDF processed successfully", "results": response},
+        status_code=200
+    )
+    
 
-        # Property data extraction prompt
-        property_data_prompt = """
-            Extract the following information from this real estate document:
-            - Property Address
-            - Price
-            - Rent (e.g., $1.50/SF)
-            - Available Square Footage
-            - Zoning
-            - Clear Height
-            - Power
-            - Drive-Ins
-            - Broker Name (if listed)
-            
-            Return a valid JSON with a 'properties' array containing objects with these fields. 
-            Use null for missing values.
-            """
-
-        # Open PDF document
-        pdf_document = fitz.open(pdf_path)
-        all_results = []
-
-        # Process each page
-        for page_num in range(len(pdf_document)):
-            page = pdf_document[page_num]
-            
-            # Convert PDF page to image
-            pix = page.get_pixmap()
-            img_data = pix.tobytes()
-            img = Image.frombytes("RGB", [pix.width, pix.height], img_data)
-            
-            # Normalize image size
-            img = normalize_image(img)
-            
-            # Convert image to bytes
-            img_byte_arr = io.BytesIO()
-            img.save(img_byte_arr, format='JPEG')
-            img_byte_arr = img_byte_arr.getvalue()
-            
-            # Encode image to base64
-            base64_image = encode_image(img_byte_arr)
-            
-            # Get OCR response from Mistral
-            ocr_response = client.ocr.process(
-                model="mistral-ocr-latest",
-                document={
-                    "type": "image_url",
-                    "image_url": f"data:image/jpeg;base64,{base64_image}" 
-                }
-            )
-            
-            # Generate GPT result
-            gpt_result = generate_gpt_result(property_data_prompt, ocr_response)
-            
-            # Extract JSON from GPT result
-            data_type, json_data = extract_json(gpt_result)
-            
-            if json_data:
-                all_results.append({
-                    'page': page_num + 1,
-                    'data': json_data
-                })
-
-        pdf_document.close()
-        return all_results
-
-    except Exception as e:
-        print(f"Error processing PDF: {e}")
-        traceback.print_exc()
-        return []
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
