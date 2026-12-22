@@ -285,7 +285,7 @@ class PropertyImageProcessor:
 #     # Configuration
 #     images_folder = "output_pdfs"
 #     json_file_path = "extracted_properties.json"
-#     gpt4_vision_api_key = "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"
+#     gpt4_vision_api_key = os.environ.get("OPENAI_API_KEY")
 #     output_json_path = "updated_properties.json"
     
 #     # Create processor and run

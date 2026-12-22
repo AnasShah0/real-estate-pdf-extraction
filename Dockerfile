@@ -23,8 +23,7 @@ EXPOSE 8000
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
-# Default environment variable (will be overridden by docker run -e or --env-file)
-ENV OPENAI_API_KEY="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"
+# Pass the key at runtime: docker run -e OPENAI_API_KEY=... (never bake it into the image)
 
 # Command to run the application
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"] 
